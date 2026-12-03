@@ -829,7 +829,7 @@ class TestServiceApp:
         provider = service_provider()
         client = make_client()
         with respx.mock:
-            token = token_route(side_effect=httpx.ConnectTimeout("slow"))
+            token_route(side_effect=httpx.ConnectTimeout("slow"))
             await refresh(provider, client)
             token_route()
             lookup = service_user_route()

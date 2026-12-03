@@ -18,6 +18,7 @@ from .constants import (
     AUTH_CODE_TTL,
     EXACT_REDIRECT_URIS,
     MAX_CLIENTS,
+    MAX_SESSION_TTL,
     PENDING_TTL,
     REFRESH_TTL,
     SERVICE_CLIENT_ID,
@@ -30,7 +31,7 @@ from .redirects import is_allowed_redirect
 from .settings import OktaConfig, Settings
 from .tokens import InvalidTokenFormat
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 _LAZY = {
     "wire_sdk1": ("fga_mcp_auth.wiring.sdk1", "wire_sdk1"),
@@ -55,6 +56,7 @@ __all__ = [
     "EXACT_REDIRECT_URIS",
     "AUTH_CODE_TTL",
     "MAX_CLIENTS",
+    "MAX_SESSION_TTL",
     "PENDING_TTL",
     "REFRESH_TTL",
     "SERVICE_CLIENT_ID",

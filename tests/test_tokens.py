@@ -482,8 +482,9 @@ class TestLegacyWindowIsAudible:
 
 class TestOffboardingWindow:
     def test_refresh_ttl_is_exactly_seven_days(self):
-        """Refresh re-mints from claims and never re-contacts Okta, so this
-        constant IS how long a deactivated Okta account keeps working."""
+        """Without the status check, refresh re-mints from claims and never
+        re-contacts Okta, so this constant IS how long a deactivated Okta account
+        keeps working. With it (v1.5) it is the tail after Okta's last answer."""
         assert REFRESH_TTL == 7 * 24 * 3600
 
     def test_seven_days_is_the_documented_worst_case(self):
@@ -500,7 +501,9 @@ class TestOffboardingWindow:
         assert claims["exp"] - claims["iat"] == 7 * 24 * 3600
 
     async def test_refresh_does_not_slide_expiry(self, provider):
-        """Otherwise a deactivated account renews itself forever."""
+        """No status check configured, so nothing vouches for the account and
+        sliding would let a deactivated one renew itself forever. (With the check
+        on and Okta confirming, v1.5 does slide — see test_session.py.)"""
         client = make_client()
         refresh = provider._mint("refresh", client.client_id, [], USER, 120)
         loaded = await provider.load_refresh_token(client, refresh)

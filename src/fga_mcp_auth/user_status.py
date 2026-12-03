@@ -59,8 +59,10 @@ This check runs on the refresh of every session on every server, so a policy of
 denying on error turns a few minutes of Okta admin-API trouble into a fleet-wide
 lockout of all staff, caused entirely by the safety feature. The <=7d REFRESH_TTL
 horizon still sits underneath as the backstop, and that is precisely what makes
-failing open affordable: the worst case of a failing check is the behavior we
-already shipped in v1.0.0.
+failing open affordable: a fail-open verdict is not `confirmed`, so it never
+extends a session (v1.5, see grants.refresh_token_grant). The worst case of a
+failing check is therefore 7 days from the last time Okta DID vouch for the
+account — the v1.0.0 bound, counted from a later starting point.
 
 Note what is NOT a failure mode of ours: HTTP 404. A user Okta has never heard of
 (or has deleted, which is where DEPROVISIONED accounts eventually go) cannot log
@@ -104,10 +106,19 @@ class StatusVerdict:
     refused a refresh — "SUSPENDED" and "NOT_FOUND" are different offboarding
     stories — and because "allowed because Okta was unreachable" must be
     distinguishable from "allowed because the account is ACTIVE" after the fact.
+
+    `confirmed` (v1.5) is that distinction made explicit for code: True only
+    when Okta itself said the account can log in, either just now or within the
+    allow cache. It is what licenses a refresh to extend the session, so it is
+    False on every fail-open path ("unavailable", "unchecked") and on every
+    denial. A separate field rather than callers comparing `status` strings,
+    because a new fail-open path added here later must not be able to extend
+    sessions by picking a status string nobody thought to exclude.
     """
 
     allow: bool
     status: str
+    confirmed: bool = False
 
 
 def admin_base(issuer: str) -> str:
@@ -430,10 +441,12 @@ class OktaUserStatus:
             return
 
         logger.info(
-            "refresh-time Okta user-status check ENABLED (%ds cache, admin token accepted by "
-            "Okta): a deactivated Okta account loses access within one access-token lifetime. "
-            "Unavailable Okta = the refresh is allowed and warned about.",
+            "refresh-time Okta user-status check ENABLED (%ds cache, %s accepted by Okta): a "
+            "deactivated Okta account loses access within one access-token lifetime, and an "
+            "Okta-confirmed refresh extends the session. Unavailable Okta = the refresh is "
+            "allowed, warned about, and extends nothing.",
             self._ttl,
+            self._cred,
             extra=common,
         )
 
@@ -475,7 +488,10 @@ class OktaUserStatus:
         now = time.monotonic()
         deadline = self._allowed_until.get(email)
         if deadline is not None and deadline > now:
-            return StatusVerdict(True, "cached")
+            # Confirmed: an entry exists only because Okta answered with a login
+            # status inside the last USER_STATUS_CACHE_TTL (unavailable results
+            # are never cached).
+            return StatusVerdict(True, "cached", confirmed=True)
         self._prune(now)
 
         # quote() with no safe characters: an email is a path SEGMENT here, and
@@ -535,7 +551,7 @@ class OktaUserStatus:
 
         if status in OKTA_LOGIN_STATUSES:
             self._allowed_until[email] = time.monotonic() + self._ttl
-            return StatusVerdict(True, status)
+            return StatusVerdict(True, status, confirmed=True)
         # Deny decisions are NEVER cached: a deactivation has to bite on the next
         # refresh, and there is no volume to save — a denied session stops
         # refreshing. It also means re-activating someone in Okta works

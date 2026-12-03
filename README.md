@@ -18,8 +18,12 @@ Enterprise Managed Auth grant, say) lands once instead of seven times.
   consume the `id_token` to learn who they are, and issue our own tokens. This
   needs only Okta's org authorization server, which every tenant has.
 * Issues **stateless HS256 tokens** that carry the user's identity in their
-  claims. Nothing is stored server-side, so a DO App Platform redeploy — which
-  happens on every push — no longer logs every staff member out.
+  claims. No token is stored server-side, so a DO App Platform redeploy — which
+  happens on every push — cannot invalidate one.
+* Optionally **persists registered OAuth clients in Postgres**
+  (`MCP_CLIENT_STORE_URL`, v1.5). Without it the DCR registry is memory-only, so
+  a redeploy forgets every client and each connected user reconnects once. A
+  store failure never blocks a login — see **Persistent client store**.
 * Enforces a **redirect allowlist at DCR registration** (Claude's exact
   callbacks `https://claude.ai/api/mcp/auth_callback` and
   `https://claude.com/api/mcp/auth_callback`, loopback, plus exact URIs for
@@ -29,9 +33,12 @@ Enterprise Managed Auth grant, say) lands once instead of seven times.
   curl and CI.
 * Ships **per-user audit logging** (SDK 2.0) and an opt-in **per-tool group
   gate**.
-* Optionally **re-checks the user's Okta status at every refresh**
-  (`OKTA_ADMIN_TOKEN`), which cuts the offboarding tail from ≤7 days to ≤1 hour.
-  Fails open by design — see **Offboarding semantics**.
+* Optionally **re-checks the user's Okta status at every refresh** (service app
+  or `OKTA_ADMIN_TOKEN`), which cuts the offboarding tail from ≤7 days to ≤1
+  hour — and, since v1.5, lets a refresh Okta confirms **extend the session**,
+  so active staff stop reconnecting every 7 days (90-day ceiling). Fails open
+  by design, and a fail-open refresh extends nothing — see **Session lifetime**
+  and **Offboarding semantics**.
 
 ## What it deliberately is not
 
@@ -61,7 +68,7 @@ Dockerfiles are `python:3.12-slim` with no git binary, and a tarball at a full
 commit SHA is immutable where a tag is not:
 
 ```
-# fga-mcp-auth v1.4.0
+# fga-mcp-auth v1.5.0
 fga-mcp-auth @ https://github.com/FGA-Repos/fga-mcp-auth/archive/<full-40-char-sha>.tar.gz
 ```
 
@@ -175,7 +182,8 @@ future change.
 | `MCP_REQUIRE_BOUND_BEARER` | no | **Default on.** `false` downgrades the refusal above to a boot warning — the retrofit-only escape hatch for quorum and ob3, whose live unprefixed bearers socialbot also holds. Set it for that deploy, re-issue the bearer, then delete the variable. Nothing else should ever set it. |
 | `MCP_ACCEPT_LEGACY_TOKENS` | no | `true` accepts pre-package tokens (no `aud`, no `v`) as format v1, for a silent retrofit cutover. Default off. Turn it back off inside the 7-day refresh window. |
 | `OKTA_SERVICE_CLIENT_ID` + `OKTA_SERVICE_PRIVATE_KEY` | no | **Preferred way to turn the refresh-time user-status check on (v1.4.0).** Client ID and private JWK (one line of JSON) of an Okta API-services app granted only `okta.users.read` and the Read-Only Administrator role. No licensed admin seat, nothing to write with if it leaks. Used instead of `OKTA_ADMIN_TOKEN` when both are set. |
-| `OKTA_ADMIN_TOKEN` | no | SSWS token for Okta's Users API. Set = the refresh-time user-status check is on (a deactivated account loses access within ≤1h instead of ≤7d). Unset = no check, v1.0.0 behavior. **Mint it from a READ-ONLY Okta admin account** — an SSWS token inherits its creator's permissions, so a Super Admin token in seven DO app environments is a fleet-wide *write* credential solving a read problem. |
+| `OKTA_ADMIN_TOKEN` | no | SSWS token for Okta's Users API. Set = the refresh-time user-status check is on (a deactivated account loses access within ≤1h instead of ≤7d, and Okta-confirmed refreshes extend the session — see **Session lifetime**). Unset = no check, v1.0.0 behavior. **Mint it from a READ-ONLY Okta admin account** — an SSWS token inherits its creator's permissions, so a Super Admin token in seven DO app environments is a fleet-wide *write* credential solving a read problem. |
+| `MCP_CLIENT_STORE_URL` | no | **Secret.** Postgres DSN (`postgresql://…?sslmode=require`) for the persistent OAuth client registry (v1.5). Set = registered clients survive a redeploy. Unset = memory only, exactly as before. The table is created on first use; the database user needs `CREATE` once, then `SELECT`/`INSERT`/`UPDATE`/`DELETE` on `oauth_clients`. **Set server-side timeouts on that database or role before enabling** (`lock_timeout = '1s'`, `statement_timeout = '2500ms'`, and a connection limit): the store gives up after 3s, but Postgres does not notice a dropped client while a query waits on a lock, so without them a lock or I/O stall plus unauthenticated lookups can exhaust the cluster's connections. Never logged. |
 | `OKTA_ALLOWED_GROUPS` | no | CSV. Server-wide login gate. Empty = any authenticated Okta user. **Non-empty with no groups claim on the app = everyone denied.** |
 | `OKTA_ALLOWED_EMAIL_DOMAINS` | no | CSV. Second login gate, checked beside groups. Empty = inert. |
 | `MCP_TOOL_GATING` | no | `true` enables `GroupGate`. Default off. |
@@ -255,7 +263,9 @@ Each server also needs its Okta redirect URI registered on the shared app:
 * **DCR is unauthenticated** (claude.ai needs it), so `/register` is an open
   write primitive. The client registry is capped at 500 with least-recently-used
   eviction, in-flight logins are capped at 5000 (oldest dropped first), and
-  rejected redirect URIs are logged by hostname only.
+  rejected redirect URIs are logged by hostname only. With the client store on,
+  the database copy is capped at 5000 rows per server (least recently used
+  pruned on write), and only SDK-shaped `client_id`s ever reach the database.
 * **Nothing user-supplied is reflected.** `/oauth/error` looks its reason up in
   a fixed table, and Okta's `error` parameter goes to the log rather than onto a
   page on our own origin — escaping stops XSS but not phishing. The error
@@ -281,7 +291,8 @@ Each server also needs its Okta redirect URI registered on the shared app:
   "typ": "access" | "refresh",
   "sub": "<okta sub>", "email": "...", "name": "...", "groups": [...],
   "client_id": "<dcr client id>", "scope": "",
-  "iat": ..., "exp": ..., "jti": "..."
+  "iat": ..., "exp": ..., "jti": "...",
+  "auth_time": ...   // refresh tokens only, since v1.5: the interactive login
 }
 ```
 
@@ -290,12 +301,38 @@ Verification pins `HS256` and requires `exp`, `iat`, `iss`, `aud`, `typ`,
 claude.ai renders as an inline Connect card and retries — so a future format
 change costs one click, never a 500.
 
-Access tokens live 1 hour, refresh tokens 7 days, and refresh does **not** slide
-the horizon — no floor, no exceptions. A refresh with 5 seconds left returns a
-5-second pair; at 0 it returns `invalid_grant`. `REFRESH_TTL` is the outer bound
-on the offboarding tail, so anything that lets a loop walk the expiry forward (a
-`max(60, …)` floor did exactly that) is the end of the guarantee, not a rounding
-detail. `OKTA_ADMIN_TOKEN` tightens the bound; it does not replace it.
+`auth_time` is optional and additive, so `v` stays 1: a v1.4 build ignores it,
+and a refresh token minted before v1.5 is treated as starting its session at its
+first v1.5 refresh. A value that is not a sane integer (not an int, ≤ 0, in the
+future, or after the token's own `iat`) is never trusted; it is treated as
+absent and logged as `auth.refresh.bad_session_start`.
+
+### Session lifetime
+
+Access tokens live 1 hour and refresh tokens 7 days (`REFRESH_TTL`). Whether a
+refresh moves that 7-day expiry depends on one thing: **did Okta just vouch for
+the account?**
+
+| Refresh | New refresh-token expiry |
+|---|---|
+| Status check **not configured** | The original one, to the second. Hard 7 days from login, as in v1.0–v1.4. |
+| Check configured, Okta **confirmed** the account (`ACTIVE` / `PASSWORD_EXPIRED`, live or from the 300s allow cache) | `now + 7 days`, capped at `auth_time + 90 days` (`MAX_SESSION_TTL`). Never earlier than before, except through that cap. |
+| Check configured, **fail-open** allow (Okta unreachable, 5xx, 429, a rejected credential, no email claim) | The original one, to the second. Nothing extends. |
+| Check configured, Okta **denied** the account | `invalid_grant`. |
+| At or past the 90-day ceiling | `invalid_grant` (`auth.refresh.session_ceiling`). The user logs in again. |
+
+So an active staff member who uses a connector at least weekly reconnects once
+every 90 days instead of every 7. The bound on a session is now Okta's answer,
+with 7 days as the tail when Okta cannot be asked and 90 days as the absolute
+ceiling.
+
+The non-extending horizon has **no floor**. A refresh with 5 seconds left
+returns a 5-second pair; at 0 it returns `invalid_grant`. An early version took
+`max(60, exp - now)`, which made a refresh in the last minute return a *later*
+expiry, so a loop could walk the session forward forever. The sliding rule
+cannot reintroduce that: the only branch that computes a later expiry is gated
+on Okta's confirmation, so a loop refreshing every few seconds during an Okta
+outage re-mints the identical expiry every hop (`TestFailOpenNeverExtends`).
 
 ### Deploying the retrofit: one forced reconnect, or the transition switch
 
@@ -334,8 +371,10 @@ the whole token design answers, so it is written down rather than inferred.
 | Path | Cut-off |
 |---|---|
 | **Interactive login** (a new connector, or any re-auth) | **Immediate.** Okta refuses the OIDC hop; we never see them. |
-| **Refresh, with `OKTA_ADMIN_TOKEN` set** | **≤1 hour** — their next refresh is `invalid_grant`, so they keep only the access token they already hold (`ACCESS_TTL`, 1h), plus at most the 300s status cache. |
-| **Refresh, without it** | **≤7 days** (`REFRESH_TTL`). Refresh re-mints from the token's own claims, so nothing about the deactivation reaches it. |
+| **Refresh, status check on, Okta answering** | **≤1 hour** — their next refresh is `invalid_grant`, so they keep only the access token they already hold (`ACCESS_TTL`, 1h), plus at most the 300s status cache. |
+| **Refresh, status check on, Okta unreachable** (fail-open) | **≤7 days from the last refresh Okta confirmed.** A fail-open refresh never extends the session, so an outage cannot keep one alive past that. |
+| **Refresh, no status check** | **≤7 days from login** (`REFRESH_TTL`). Refresh re-mints from the token's own claims, so nothing about the deactivation reaches it. |
+| **Absolute ceiling, every path** | **90 days from login** (`MAX_SESSION_TTL`). |
 | **`MCP_BEARER_TOKEN`** | **Never.** It is a service credential, not a person, and it does not refresh. Rotate it. |
 | **Emergency kill switch** | **Rotate `MCP_TOKEN_SECRET`.** Every token that server ever signed stops verifying at the next request. Fleet-wide means rotating it on each server, which is the point — distinct secrets per server. |
 
@@ -348,6 +387,16 @@ failing check is exactly the v1.0.0 behavior. A denial logs
 `auth.refresh.user_inactive` with the email and the Okta status, and answers
 `invalid_grant` with the same description an expired refresh token gets, so
 claude.ai shows the reconnect card and Okta does the actual refusing.
+
+⚠️ **The status check sees account status, not app access.** It asks "can this
+person log in to Okta at all", not "are they still in `OKTA_ALLOWED_GROUPS`",
+"is their email domain still allowed", or "are they still assigned to the OIDC
+app". Those are enforced only at the interactive login. Before v1.5 a change to
+any of them reached a live session within 7 days; with the check on, a session
+that Okta keeps confirming can now last up to **90 days**. To cut one person off
+from one server without deactivating them in Okta, rotate that server's
+`MCP_TOKEN_SECRET` (everyone on it reconnects). A per-server group check at
+refresh would close this properly; it is not built.
 
 `ACTIVE` and `PASSWORD_EXPIRED` pass. Everything else denies — `SUSPENDED`,
 `DEPROVISIONED`, `LOCKED_OUT`, a 404 (deprovisioned accounts are eventually
@@ -369,10 +418,39 @@ itself (`GET /api/v1/users/me`, once, 5s, never fatal) and logs the verdict:
 | Boot / first-refresh log | Means |
 |---|---|
 | `...check DISABLED (OKTA_ADMIN_TOKEN not set)` | v1.0.0 behavior, on purpose. |
-| `...check CONFIGURED` | The env var is set. Nothing verified yet — Okta has not been asked. |
-| `...check ENABLED (…admin token accepted by Okta)` | Running. This is the line to alert on the absence of. |
+| `...check CONFIGURED` | A credential is set (named in the line since v1.5). Nothing verified yet — Okta has not been asked. |
+| `...check ENABLED (…<credential> accepted by Okta)` | Running. This is the line to alert on the absence of. Names the credential in use (the service app or `OKTA_ADMIN_TOKEN`) since v1.5. |
 | `...check is EFFECTIVELY OFF` (ERROR) | Okta rejected the token (401/403). Re-mint it; until then the tail is `REFRESH_TTL`. |
 | `Could not verify OKTA_ADMIN_TOKEN…` (WARNING) | Indeterminate — Okta was unreachable. The token may be fine. |
+
+## Persistent client store (optional, v1.5)
+
+Tokens survive a redeploy; the OAuth *clients* they were issued to did not.
+Claude registers itself through DCR, that registration lived only in memory,
+and after a restart the SDK answered the next `/token` call with
+`invalid_client` — one reconnect per user per push. Set `MCP_CLIENT_STORE_URL`
+and each registration is written through to Postgres; a memory miss reads it
+back.
+
+* **Postgres can never break login.** Unreachable, slow (3s budget per
+  operation), busy, missing table, unreadable row: each is a WARNING
+  (`auth.client_store.unavailable` / `.busy` / `.schema` / `.rejected`) and the
+  answer "not stored" / "not found". The worst case is the pre-v1.5 behavior.
+* **Cheap to refuse.** Only `client_id`s shaped like the SDK's own (`uuid4`)
+  reach the database; unknown ids are remembered for 60s (1000 max); at most
+  two store operations run per process and the third fails fast. No pool:
+  connect, run, close, so one server holds at most two connections.
+* **Encrypted and scoped.** One shared table, `oauth_clients`, keyed by
+  (server slug, client_id). The record — including the `client_secret` — is
+  Fernet-encrypted under an HKDF key derived from `MCP_TOKEN_SECRET` and the
+  slug, and must name the same server and client_id once decrypted. **Rotating
+  `MCP_TOKEN_SECRET` therefore also forgets every stored client** (one
+  reconnect, which the rotation causes anyway).
+* **Re-validated.** A stored row's redirect URIs are re-checked against the
+  current allowlist before it is trusted.
+* **Housekeeping on write**: this server's rows unused for 180 days are deleted,
+  and rows beyond the 5000 most recently used.
+* Boot logs `OAuth client store ENABLED` or `DISABLED`; the DSN is never logged.
 
 ## Deliberate behavior changes vs. live quorum and ob3 — FLAGGED
 
@@ -388,7 +466,7 @@ discovered at deploy time.
 | 3 | **The service bearer must be slug-bound.** | Both live servers, which run unprefixed bearers. | Their retrofit deploy must set `MCP_REQUIRE_BOUND_BEARER=false`, or the server will not boot. |
 | 4 | **Fail-loud startup**: missing Okta config refuses to boot. | ob3, which could boot with SSO silently disabled. | Nothing, if the env is complete. That is the point. |
 | 5 | **Revocation is advertised as disabled** (`RevocationOptions(enabled=False)`). | Both. | `/revoke` disappears. It never revoked anything — stateless tokens — so it returned 200 while the token kept working. |
-| 6 | **Consent page on every connect** (1.3.0). `GET /login` renders a page naming the redirect target and the client's self-reported name, sets a per-login HttpOnly cookie, and only the `POST` Continue from that browser goes on to Okta. `/okta/callback` refuses on our origin, minting nothing, unless that browser consented. | Every consuming server. `/login` accepts `POST` again — it carries only `state`, no credential. | One extra click per connect (re-auth is at most weekly). It cannot tell an attacker-started claude.ai/cursor.com flow from a real one — the page truthfully names claude.ai — so that half rests on those services binding OAuth `state` to their session. |
+| 6 | **Consent page on every connect** (1.3.0). `GET /login` renders a page naming the redirect target and the client's self-reported name, sets a per-login HttpOnly cookie, and only the `POST` Continue from that browser goes on to Okta. `/okta/callback` refuses on our origin, minting nothing, unless that browser consented. | Every consuming server. `/login` accepts `POST` again — it carries only `state`, no credential. | One extra click per connect (re-auth is at most weekly; with the v1.5 sliding session, as rarely as every 90 days). It cannot tell an attacker-started claude.ai/cursor.com flow from a real one — the page truthfully names claude.ai — so that half rests on those services binding OAuth `state` to their session. |
 
 Denial messages are the mitigation for (1): the fixed `error_description` for a
 group denial says to ask for the Okta group, and for a domain denial says to use
@@ -422,6 +500,34 @@ uv run --isolated --group dev --group sdk2 pytest    # mcp>=2
 wrong leg; everything else runs on both.
 
 ## Changelog
+
+### 1.5.0
+
+* **New — sessions extend on an Okta-confirmed refresh.** With the user-status
+  check configured, a refresh that Okta confirms (live, or from the allow cache)
+  moves the refresh-token expiry to now + 7 days, up to 90 days after the
+  interactive login (`MAX_SESSION_TTL`), then `invalid_grant`. Active staff stop
+  reconnecting every 7 days. A fail-open refresh, or a server without the check,
+  keeps the original horizon exactly as in 1.4.0. See **Session lifetime**.
+  *Trade-off:* group, email-domain and app-assignment changes are only enforced
+  at login, so with the check on they can take up to 90 days (was 7) to reach a
+  session that Okta keeps confirming — see **Offboarding semantics**.
+* *Accepted with the above:* refresh tokens are stateless and not rotated, so a stolen refresh token (with its client credentials) is now usable for up to 90 days while the real user stays active, where it was 7, and the client registry keeps it usable across redeploys. Refresh-token rotation with a per-login family id is the upgrade path.
+* *Rollback note:* 1.4.x re-mints refresh tokens without `auth_time`, so a 1.5 → 1.4 → 1.5 round trip restarts every session's 90-day clock.
+* **New — `auth_time` claim on refresh tokens**, set at login and copied through
+  every refresh. Additive; `v` is still 1. Tokens without it start their session
+  clock at their first 1.5.0 refresh.
+* **New — `StatusVerdict.confirmed`**, true only when Okta itself answered with
+  a login status (live or cached). It, not a status string, is what allows an
+  extension.
+* **New — optional persistent client registry (`MCP_CLIENT_STORE_URL`).**
+  Redeploys stop forcing a reconnect. Opt-in, fails to "not found", never blocks
+  login. See **Persistent client store**. Adds the `asyncpg` dependency.
+* **Fixed — status-check boot lines name the credential in use.** The
+  `CONFIGURED`, `ENABLED` and missing-`OKTA_ISSUER` lines said
+  `OKTA_ADMIN_TOKEN` / "admin token" even when the service app was in use. The
+  monitored phrases are unchanged.
+* `MAX_SESSION_TTL` is exported from the package root.
 
 ### 1.4.0
 

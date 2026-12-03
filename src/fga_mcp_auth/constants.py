@@ -27,24 +27,40 @@ EXACT_REDIRECT_URIS = frozenset(
 
 # --- lifetimes --------------------------------------------------------------
 ACCESS_TTL = 3600  # 1h — short because stateless tokens can't be revoked
-# Bounds the offboarding tail. Refresh re-mints from the token's own claims, so
-# without OKTA_ADMIN_TOKEN set (see below) nothing re-contacts Okta and a
-# deactivated account keeps working until its refresh token expires: this window
-# IS that exposure, and it stays the backstop even with the check on.
-# 7d rather than 24h because staff
-# Okta sessions are 12h with a persistent cookie, so re-login is normally a silent
-# redirect — but a daily one would still be felt. Do not raise this back to 30d.
-# Immediate cut-off would need Okta's own refresh token exchanged on each refresh,
-# which we can't do: our tokens are signed but NOT encrypted, so embedding an Okta
-# credential in them would hand it to the client.
+# How long a refresh token lives past the last moment Okta vouched for its owner.
+#
+# Refresh re-mints from the token's own claims, so with no user-status check
+# configured nothing re-contacts Okta and this window, counted from the
+# interactive login, IS the offboarding exposure: a hard 7 days, never slid.
+#
+# With the check configured (v1.5), a refresh that Okta positively confirms
+# (status in OKTA_LOGIN_STATUSES, live or from the allow cache) moves the expiry
+# to now + REFRESH_TTL. That is safe because the bound is now Okta's answer, not
+# the clock: a deactivated account is refused at its next refresh. REFRESH_TTL
+# becomes the TAIL for when Okta cannot be asked — a fail-open refresh never
+# extends anything, so an outage leaves at most 7 days from the last confirmed
+# refresh — and MAX_SESSION_TTL below is the absolute ceiling either way.
+#
+# Still 7d and not longer: it is the worst case whenever the check cannot run
+# (unset, dead credential, Okta down), so raising it widens exactly the windows
+# nobody is watching. Immediate cut-off would need Okta's own refresh token
+# exchanged on each refresh, which we can't do: our tokens are signed but NOT
+# encrypted, so embedding an Okta credential in them would hand it to the client.
 REFRESH_TTL = 7 * 24 * 3600
+# Absolute ceiling on one session, counted from the interactive login (the
+# refresh token's `auth_time` claim). However many times Okta confirms the
+# account, the session ends here and the user logs in again — which also bounds
+# anything the status check cannot see, such as a group or email-domain gate
+# that tightened after login (those are only enforced at /okta/callback).
+MAX_SESSION_TTL = 90 * 24 * 3600
 AUTH_CODE_TTL = 300
 PENDING_TTL = 600  # how long the Okta round-trip can take before state expires
 
 # --- refresh-time Okta user-status check (opt-in, OKTA_ADMIN_TOKEN) ---------
-# With the check on, the paragraph above still holds as the BACKSTOP but stops
-# being the whole story: a deactivated account loses access on its next refresh,
-# so the tail is one ACCESS_TTL plus at most this cache window rather than 7d.
+# With the check on, a deactivated account loses access on its next refresh, so
+# the tail is one ACCESS_TTL plus at most this cache window rather than 7d — and
+# a confirmed answer (live or cached) is also what lets a refresh extend the
+# session (see REFRESH_TTL above).
 #
 # 300s is the trade between how fresh a deactivation is and how many admin-API
 # calls a fleet of seven servers makes on every session refresh. Raising it
@@ -81,6 +97,34 @@ MAX_CLIENTS = 500
 # bounded memory, at the cost that a flood can evict a real in-flight login
 # (oldest first), which then fails as "invalid or expired" and is retried.
 MAX_PENDING = 5000
+
+# --- persistent client store (opt-in, MCP_CLIENT_STORE_URL) -----------------
+# The registry above, written through to Postgres so a redeploy does not forget
+# every registered client (see client_store.py). Every number here is sized for
+# one fact: the store sits on an UNAUTHENTICATED path (/register, and the client
+# lookup behind /authorize and /token) and on a tiny shared database (about 22
+# connections across ten servers), so it has to be cheap to refuse.
+#
+# Whole-operation budget: connect, query, close. A slow database must turn into
+# "not found" quickly, not into a hung /token request claude.ai is waiting on.
+CLIENT_STORE_TIMEOUT = 3.0
+# Concurrent store operations per process. No pool: each operation opens and
+# closes its own connection, so this is also the most connections one server can
+# ever hold. Past it, a lookup is "not found" and a registration is memory-only.
+CLIENT_STORE_MAX_IN_FLIGHT = 2
+# Unknown client_ids remembered as unknown, so replaying one does not cost a
+# connection each time. Bounded both ways: a flood of distinct ids evicts the
+# oldest, and an entry expires so a genuinely new row is found within a minute.
+CLIENT_STORE_MISS_CACHE_SIZE = 1000
+CLIENT_STORE_MISS_TTL = 60
+# Rows this server has not loaded for this long are deleted on the next write.
+CLIENT_STORE_IDLE_DAYS = 180
+# Rows kept per server, most recently used first; the rest are deleted on the
+# next write. The database twin of MAX_CLIENTS: /register is an open write
+# primitive, and without a cap a registration flood is unbounded disk on a
+# database ten servers share. Same trade as the in-memory cap: a flood can push
+# out an idle client, which then re-registers on its next connect.
+CLIENT_STORE_MAX_ROWS = 5000
 
 # --- identity ---------------------------------------------------------------
 SERVICE_CLIENT_ID = "fga-service-token"  # synthetic client_id for the static bearer

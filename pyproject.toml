@@ -1,6 +1,6 @@
 [project]
 name = "fga-mcp-auth"
-version = "1.4.0"
+version = "1.5.0"
 description = "FGA's shared Okta OIDC auth layer for MCP servers (SDK 1.x and 2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -10,10 +10,13 @@ dependencies = [
     # Spans both SDK lines on purpose; the wiring helpers gate at runtime.
     "mcp>=1.26.0,<3.0.0",
     "pyjwt[crypto]>=2.9.0",
+    # Used directly by client_store (Fernet, HKDF), not only through pyjwt[crypto].
+    "cryptography>=42",
     "httpx>=0.27.0",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
     "starlette>=0.37",
+    "asyncpg>=0.30",
 ]
 
 [dependency-groups]

@@ -183,7 +183,7 @@ future change.
 | `MCP_ACCEPT_LEGACY_TOKENS` | no | `true` accepts pre-package tokens (no `aud`, no `v`) as format v1, for a silent retrofit cutover. Default off. Turn it back off inside the 7-day refresh window. |
 | `OKTA_SERVICE_CLIENT_ID` + `OKTA_SERVICE_PRIVATE_KEY` | no | **Preferred way to turn the refresh-time user-status check on (v1.4.0).** Client ID and private JWK (one line of JSON) of an Okta API-services app granted only `okta.users.read` and the Read-Only Administrator role. No licensed admin seat, nothing to write with if it leaks. Used instead of `OKTA_ADMIN_TOKEN` when both are set. |
 | `OKTA_ADMIN_TOKEN` | no | SSWS token for Okta's Users API. Set = the refresh-time user-status check is on (a deactivated account loses access within ≤1h instead of ≤7d, and Okta-confirmed refreshes extend the session — see **Session lifetime**). Unset = no check, v1.0.0 behavior. **Mint it from a READ-ONLY Okta admin account** — an SSWS token inherits its creator's permissions, so a Super Admin token in seven DO app environments is a fleet-wide *write* credential solving a read problem. |
-| `MCP_CLIENT_STORE_URL` | no | **Secret.** Postgres DSN (`postgresql://…?sslmode=require`) for the persistent OAuth client registry (v1.5). Set = registered clients survive a redeploy. Unset = memory only, exactly as before. The table is created on first use; the database user needs `CREATE` once, then `SELECT`/`INSERT`/`UPDATE`/`DELETE` on `oauth_clients`. Never logged. |
+| `MCP_CLIENT_STORE_URL` | no | **Secret.** Postgres DSN (`postgresql://…?sslmode=require`) for the persistent OAuth client registry (v1.5). Set = registered clients survive a redeploy. Unset = memory only, exactly as before. The table is created on first use; the database user needs `CREATE` once, then `SELECT`/`INSERT`/`UPDATE`/`DELETE` on `oauth_clients`. **Set server-side timeouts on that database or role before enabling** (`lock_timeout = '1s'`, `statement_timeout = '2500ms'`, and a connection limit): the store gives up after 3s, but Postgres does not notice a dropped client while a query waits on a lock, so without them a lock or I/O stall plus unauthenticated lookups can exhaust the cluster's connections. Never logged. |
 | `OKTA_ALLOWED_GROUPS` | no | CSV. Server-wide login gate. Empty = any authenticated Okta user. **Non-empty with no groups claim on the app = everyone denied.** |
 | `OKTA_ALLOWED_EMAIL_DOMAINS` | no | CSV. Second login gate, checked beside groups. Empty = inert. |
 | `MCP_TOOL_GATING` | no | `true` enables `GroupGate`. Default off. |
@@ -512,6 +512,8 @@ wrong leg; everything else runs on both.
   *Trade-off:* group, email-domain and app-assignment changes are only enforced
   at login, so with the check on they can take up to 90 days (was 7) to reach a
   session that Okta keeps confirming — see **Offboarding semantics**.
+* *Accepted with the above:* refresh tokens are stateless and not rotated, so a stolen refresh token (with its client credentials) is now usable for up to 90 days while the real user stays active, where it was 7, and the client registry keeps it usable across redeploys. Refresh-token rotation with a per-login family id is the upgrade path.
+* *Rollback note:* 1.4.x re-mints refresh tokens without `auth_time`, so a 1.5 → 1.4 → 1.5 round trip restarts every session's 90-day clock.
 * **New — `auth_time` claim on refresh tokens**, set at login and copied through
   every refresh. Additive; `v` is still 1. Tokens without it start their session
   clock at their first 1.5.0 refresh.

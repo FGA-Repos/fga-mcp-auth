@@ -319,6 +319,7 @@ version = "1.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "asyncpg" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "mcp", version = "1.29.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-12-fga-mcp-auth-sdk1'" },
     { name = "mcp", version = "2.1.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-12-fga-mcp-auth-sdk2' or extra != 'group-12-fga-mcp-auth-sdk1'" },
@@ -345,6 +346,7 @@ sdk2 = [
 [package.metadata]
 requires-dist = [
     { name = "asyncpg", specifier = ">=0.30" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mcp", specifier = ">=1.26.0,<3.0.0" },
     { name = "pydantic", specifier = ">=2.7" },

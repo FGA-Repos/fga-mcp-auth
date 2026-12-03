@@ -61,7 +61,7 @@ Dockerfiles are `python:3.12-slim` with no git binary, and a tarball at a full
 commit SHA is immutable where a tag is not:
 
 ```
-# fga-mcp-auth v1.3.0
+# fga-mcp-auth v1.4.0
 fga-mcp-auth @ https://github.com/FGA-Repos/fga-mcp-auth/archive/<full-40-char-sha>.tar.gz
 ```
 
@@ -174,6 +174,7 @@ future change.
 | `MCP_BEARER_TOKEN` | no | Static service token for socialbot / curl / CI. Unset = no service path. **Must be `<MCP_SERVER_SLUG>.<random>`** — anything else refuses to boot (see `MCP_REQUIRE_BOUND_BEARER`). A value of exactly `<slug>.` is always fatal. |
 | `MCP_REQUIRE_BOUND_BEARER` | no | **Default on.** `false` downgrades the refusal above to a boot warning — the retrofit-only escape hatch for quorum and ob3, whose live unprefixed bearers socialbot also holds. Set it for that deploy, re-issue the bearer, then delete the variable. Nothing else should ever set it. |
 | `MCP_ACCEPT_LEGACY_TOKENS` | no | `true` accepts pre-package tokens (no `aud`, no `v`) as format v1, for a silent retrofit cutover. Default off. Turn it back off inside the 7-day refresh window. |
+| `OKTA_SERVICE_CLIENT_ID` + `OKTA_SERVICE_PRIVATE_KEY` | no | **Preferred way to turn the refresh-time user-status check on (v1.4.0).** Client ID and private JWK (one line of JSON) of an Okta API-services app granted only `okta.users.read` and the Read-Only Administrator role. No licensed admin seat, nothing to write with if it leaks. Used instead of `OKTA_ADMIN_TOKEN` when both are set. |
 | `OKTA_ADMIN_TOKEN` | no | SSWS token for Okta's Users API. Set = the refresh-time user-status check is on (a deactivated account loses access within ≤1h instead of ≤7d). Unset = no check, v1.0.0 behavior. **Mint it from a READ-ONLY Okta admin account** — an SSWS token inherits its creator's permissions, so a Super Admin token in seven DO app environments is a fleet-wide *write* credential solving a read problem. |
 | `OKTA_ALLOWED_GROUPS` | no | CSV. Server-wide login gate. Empty = any authenticated Okta user. **Non-empty with no groups claim on the app = everyone denied.** |
 | `OKTA_ALLOWED_EMAIL_DOMAINS` | no | CSV. Second login gate, checked beside groups. Empty = inert. |
@@ -421,6 +422,11 @@ uv run --isolated --group dev --group sdk2 pytest    # mcp>=2
 wrong leg; everything else runs on both.
 
 ## Changelog
+
+### 1.4.0
+
+* **New: the user-status check can authenticate as an Okta API-services app** (`OKTA_SERVICE_CLIENT_ID`, `OKTA_SERVICE_PRIVATE_KEY`; client credentials with `private_key_jwt`, scope `okta.users.read`). A read-only SSWS token needs a licensed read-only admin user; a service app does not. Same verdicts and the same fail-open policy. The canary is `GET /api/v1/users?limit=1`, because `/users/me` rejects app tokens (403 E0000005).
+* No behavior change for servers that set neither variable, or only `OKTA_ADMIN_TOKEN`.
 
 ### 1.3.0
 

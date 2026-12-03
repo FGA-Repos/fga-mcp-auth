@@ -26,6 +26,16 @@ app environments is a fleet-wide write credential solving a read problem. The
 only requests this package ever makes are `GET /api/v1/users/{login}` and, once
 per process, the `GET /api/v1/users/me` canary described below.
 
+## Two ways to authenticate (v1.4)
+
+`OKTA_SERVICE_CLIENT_ID` + `OKTA_SERVICE_PRIVATE_KEY` name an Okta API-services
+app (client credentials, `private_key_jwt`) granted only `okta.users.read` and
+the Read-Only Administrator role. That is the preferred credential: it is not a
+person, so it needs no licensed read-only admin seat, and it cannot write even
+if it leaks. `OKTA_ADMIN_TOKEN` (SSWS) still works and is used when the service
+app is not configured. The canary differs: `/users/me` has no meaning for an
+app token, so the service app proves itself with `GET /api/v1/users?limit=1`.
+
 ## Why there is a canary
 
 Setting OKTA_ADMIN_TOKEN is what turns the check on, but it is not what makes it
@@ -66,12 +76,15 @@ question about the email claim instead.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
 import httpx
+import jwt
 
 from .constants import (
     OKTA_LOGIN_STATUSES,
@@ -111,6 +124,137 @@ def admin_base(issuer: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+class OktaCredentialError(Exception):
+    """The Okta credential could not produce an Authorization header.
+
+    `definitive` separates "Okta said no to this credential" (a bad key, a
+    deleted or deactivated app, a missing scope grant — nothing will fix it but
+    an operator) from "Okta could not be asked right now" (timeout, 5xx, 429).
+    The checker fails open on both; only the first is worth an ERROR.
+    """
+
+    def __init__(self, reason: str, *, definitive: bool) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.definitive = definitive
+
+
+def load_service_key(private_key: str) -> jwt.PyJWK:
+    """Parse OKTA_SERVICE_PRIVATE_KEY (a private JWK as JSON). Raises ValueError.
+
+    One exception type for every way this can be wrong — not JSON, not a JWK,
+    a PUBLIC JWK pasted by mistake — so the provider has a single thing to
+    catch at boot, and so no parser message that might echo key material is
+    propagated.
+    """
+    try:
+        data = json.loads(private_key)
+        key = jwt.PyJWK(data)
+    except Exception as exc:  # noqa: BLE001 - json, jwt and cryptography all raise their own
+        raise ValueError(f"not a usable JWK ({type(exc).__name__})") from None
+    if not isinstance(data, dict) or "d" not in data:
+        raise ValueError("the JWK has no private component; paste the PRIVATE key")
+    return key
+
+
+class OktaServiceAppAuth:
+    """Bearer tokens from an Okta API-services app (client credentials).
+
+    The alternative to an SSWS token, and the better one: an SSWS token is a
+    person (it inherits its creator's admin role, so a read-only one costs a
+    licensed read-only admin user), while a service app is an app — no seat, one
+    granted scope (`okta.users.read`), and a key that can be rotated without
+    anyone logging in. Okta only issues org-scoped tokens to a client that
+    authenticates with `private_key_jwt`, hence the signed assertion.
+
+    Tokens are fixed at one hour and there is no refresh token: when one is
+    about to lapse, sign a new assertion and ask again.
+    """
+
+    scope = "okta.users.read"
+    # Re-mint this long before Okta's expiry, so a token is never presented in
+    # its last seconds and rejected mid-flight.
+    _SKEW = 60
+    _ASSERTION_TTL = 300  # Okta's ceiling is one hour; minutes is all a POST needs
+
+    def __init__(
+        self, *, base: str, client_id: str, key: jwt.PyJWK, http: httpx.AsyncClient
+    ) -> None:
+        self._token_url = f"{base}/oauth2/v1/token"
+        self._client_id = client_id
+        self._key = key
+        self._http = http
+        self._token: str | None = None
+        self._expires_at = 0.0  # monotonic
+
+    def invalidate(self) -> None:
+        """Forget the cached token: Okta just answered 401 to it."""
+        self._token = None
+
+    def _assertion(self) -> str:
+        now = int(time.time())
+        claims = {
+            "iss": self._client_id,
+            "sub": self._client_id,
+            "aud": self._token_url,
+            "iat": now,
+            "exp": now + self._ASSERTION_TTL,
+            "jti": str(uuid.uuid4()),
+        }
+        headers = {"kid": self._key.key_id} if self._key.key_id else None
+        return jwt.encode(
+            claims, self._key.key, algorithm=self._key.algorithm_name, headers=headers
+        )
+
+    async def headers(self, *, timeout: float | None = None) -> dict[str, str]:
+        """The Authorization header for one admin-API call. Raises OktaCredentialError.
+
+        shortcut: no lock, so two concurrent refreshes at the top of the hour
+        can both mint. That costs one duplicate token request and both tokens
+        are valid; a single-flight future is the upgrade if it ever matters.
+        """
+        if self._token is not None and time.monotonic() < self._expires_at:
+            return {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
+        form = {
+            "grant_type": "client_credentials",
+            "scope": self.scope,
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "client_assertion": self._assertion(),
+        }
+        kwargs = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = await self._http.post(self._token_url, data=form, **kwargs)
+        except httpx.HTTPError as exc:
+            raise OktaCredentialError(
+                f"token request failed ({type(exc).__name__}: {exc})", definitive=False
+            ) from exc
+        if resp.status_code in (400, 401, 403):
+            # invalid_client (wrong key, deleted or deactivated app) and
+            # invalid_scope (the okta.users.read grant is missing) both land
+            # here. Okta's `error` code is a fixed vocabulary, safe to log; the
+            # description is not echoed.
+            try:
+                code = str(resp.json().get("error", ""))[:40]
+            except ValueError:
+                code = ""
+            raise OktaCredentialError(
+                f"token endpoint HTTP {resp.status_code} {code}".rstrip(), definitive=True
+            )
+        if resp.status_code != 200:
+            raise OktaCredentialError(f"token endpoint HTTP {resp.status_code}", definitive=False)
+        try:
+            body = resp.json()
+            token = body["access_token"]
+            lifetime = int(body.get("expires_in", 3600))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise OktaCredentialError(
+                f"unreadable token response ({type(exc).__name__})", definitive=False
+            ) from exc
+        self._token = token
+        self._expires_at = time.monotonic() + max(0, lifetime - self._SKEW)
+        return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+
 class OktaUserStatus:
     """Asks Okta whether an email still belongs to an account that can log in."""
 
@@ -118,13 +262,16 @@ class OktaUserStatus:
         self,
         *,
         issuer: str,
-        admin_token: str,
+        admin_token: str | None = None,
+        service_client_id: str | None = None,
+        service_key: jwt.PyJWK | None = None,
         ttl: int = USER_STATUS_CACHE_TTL,
         timeout: float = USER_STATUS_TIMEOUT,
         server: str = "",
     ) -> None:
+        if not admin_token and not (service_client_id and service_key):
+            raise ValueError("OktaUserStatus needs an SSWS token or a service app client id + key")
         self._base = admin_base(issuer)
-        self._headers = {"Authorization": f"SSWS {admin_token}", "Accept": "application/json"}
         self._ttl = ttl
         # Only for the log lines: a fleet-wide "this check is OFF" alarm has to
         # say which of the seven servers is shouting.
@@ -143,6 +290,36 @@ class OktaUserStatus:
         # life of the process, no close() hook, because the provider is built by
         # the wiring helper and the app lifespan never sees it.
         self._http = httpx.AsyncClient(timeout=timeout)
+        # The service app wins when both are configured: it is the narrower
+        # credential, and a leftover SSWS token should not keep being used.
+        self._service: OktaServiceAppAuth | None = None
+        self._headers: dict[str, str] = {}
+        if service_client_id and service_key:
+            self._service = OktaServiceAppAuth(
+                base=self._base, client_id=service_client_id, key=service_key, http=self._http
+            )
+            # `/users/me` is "the user this token belongs to", and an app token
+            # belongs to no user (Okta answers 403 E0000005). A one-row list
+            # proves the same two things — the credential is accepted and it can
+            # read users.
+            self._canary_url = f"{self._base}/api/v1/users?limit=1"
+            self._cred = "the Okta service app (OKTA_SERVICE_CLIENT_ID / OKTA_SERVICE_PRIVATE_KEY)"
+            self._fix = (
+                "Check the app is ACTIVE in Okta, that its public key matches "
+                "OKTA_SERVICE_PRIVATE_KEY, that okta.users.read is granted, and that it "
+                "holds the Read-Only Administrator role."
+            )
+        else:
+            self._headers = {"Authorization": f"SSWS {admin_token}", "Accept": "application/json"}
+            self._canary_url = f"{self._base}/api/v1/users/me"
+            self._cred = "OKTA_ADMIN_TOKEN"
+            self._fix = "Re-mint the token from a READ-ONLY Okta admin account."
+
+    async def _auth_headers(self, *, timeout: float | None = None) -> dict[str, str]:
+        """Static for SSWS; a cached Bearer token for the service app."""
+        if self._service is None:
+            return self._headers
+        return await self._service.headers(timeout=timeout)
 
     async def verify_admin_token(self) -> None:
         """Ask Okta once whether OKTA_ADMIN_TOKEN is a credential it accepts.
@@ -159,20 +336,34 @@ class OktaUserStatus:
         which of the three states the check is really in.
         """
         self._token_verified = True
-        url = f"{self._base}/api/v1/users/me"
+        url = self._canary_url
         common = {"event_category": "auth.config", "server": self._server}
         try:
-            resp = await self._http.get(
-                url, headers=self._headers, timeout=USER_STATUS_BOOT_TIMEOUT
-            )
+            headers = await self._auth_headers(timeout=USER_STATUS_BOOT_TIMEOUT)
+        except OktaCredentialError as exc:
+            if exc.definitive:
+                self._log_effectively_off(exc.reason, common)
+            else:
+                logger.warning(
+                    "Could not verify %s against Okta (%s); the refresh-time "
+                    "user-status check is configured but unproven. Watch for "
+                    "auth.refresh.status_check_unavailable.",
+                    self._cred,
+                    exc.reason,
+                    extra={**common, "event_category": "auth.config.warning"},
+                )
+            return
+        try:
+            resp = await self._http.get(url, headers=headers, timeout=USER_STATUS_BOOT_TIMEOUT)
         except httpx.HTTPError as exc:
             # Indeterminate, not bad: the token may be perfectly good and Okta
             # merely unreachable right now. Every real lookup fails open and
             # warns on its own, so this does not need to escalate.
             logger.warning(
-                "Could not verify OKTA_ADMIN_TOKEN against Okta (%s: %s); the refresh-time "
+                "Could not verify %s against Okta (%s: %s); the refresh-time "
                 "user-status check is configured but unproven. Watch for "
                 "auth.refresh.status_check_unavailable.",
+                self._cred,
                 type(exc).__name__,
                 exc,
                 extra={**common, "event_category": "auth.config.warning"},
@@ -185,22 +376,17 @@ class OktaUserStatus:
             # offboarding tail is silently back to REFRESH_TTL while the config
             # says otherwise. ERROR because nothing else in this module can tell
             # an operator that the feature they turned on is not running.
-            logger.error(
-                "refresh-time Okta user-status check is EFFECTIVELY OFF: Okta rejected "
-                "OKTA_ADMIN_TOKEN with HTTP %d (revoked, mistyped, or the admin account it "
-                "was minted from lacks user-read). Every refresh will fail open, so a "
-                "deactivated Okta account keeps working for up to REFRESH_TTL (7 days). "
-                "Re-mint the token from a READ-ONLY Okta admin account.",
-                resp.status_code,
-                extra={**common, "event_category": "auth.config.error"},
-            )
+            if self._service is not None:
+                self._service.invalidate()
+            self._log_effectively_off(f"HTTP {resp.status_code}", common)
             return
 
         if resp.status_code != 200:
             logger.warning(
-                "Could not verify OKTA_ADMIN_TOKEN against Okta (HTTP %d); the refresh-time "
+                "Could not verify %s against Okta (HTTP %d); the refresh-time "
                 "user-status check is configured but unproven. Watch for "
                 "auth.refresh.status_check_unavailable.",
+                self._cred,
                 resp.status_code,
                 extra={**common, "event_category": "auth.config.warning"},
             )
@@ -212,6 +398,19 @@ class OktaUserStatus:
             "Unavailable Okta = the refresh is allowed and warned about.",
             self._ttl,
             extra=common,
+        )
+
+    def _log_effectively_off(self, reason: str, common: dict[str, str]) -> None:
+        """The one line an operator must not miss; the Better Stack alert keys on
+        "user-status check is EFFECTIVELY OFF", so keep that phrase intact."""
+        logger.error(
+            "refresh-time Okta user-status check is EFFECTIVELY OFF: Okta rejected "
+            "%s (%s). Every refresh will fail open, so a deactivated Okta account keeps "
+            "working for up to REFRESH_TTL (7 days). %s",
+            self._cred,
+            reason,
+            self._fix,
+            extra={**common, "event_category": "auth.config.error"},
         )
 
     async def check(self, email: str) -> StatusVerdict:
@@ -239,7 +438,14 @@ class OktaUserStatus:
         # "+" tags or a stray "/" would otherwise re-target the request.
         url = f"{self._base}/api/v1/users/{quote(email, safe='')}"
         try:
-            resp = await self._http.get(url, headers=self._headers)
+            headers = await self._auth_headers()
+        except OktaCredentialError as exc:
+            # No token, no question to ask. Same policy as an unreachable Users
+            # API: ours to fix, so allow and warn.
+            self._unavailable(email, exc.reason)
+            return StatusVerdict(True, "unavailable")
+        try:
+            resp = await self._http.get(url, headers=headers)
         except httpx.HTTPError as exc:
             # Covers timeouts, DNS and connection failures — httpx.TimeoutException
             # is a subclass — and never lets an admin-API problem become a 500 on
@@ -253,6 +459,11 @@ class OktaUserStatus:
             # 401/403 (SSWS token revoked, rotated, or under-scoped), 429, 5xx.
             # All of them are misconfiguration or capacity on our side, so they
             # get the fail-open path rather than every staff member's session.
+            if resp.status_code == 401 and self._service is not None:
+                # A Bearer token Okta no longer honors (revoked, or the app was
+                # deactivated and re-activated): drop it so the next refresh
+                # asks for a new one instead of replaying this one for an hour.
+                self._service.invalidate()
             self._unavailable(email, f"HTTP {resp.status_code}")
             return StatusVerdict(True, "unavailable")
 

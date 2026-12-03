@@ -172,6 +172,18 @@ class Settings(BaseSettings):
     # GET /api/v1/users/me per process to prove this token still works.
     okta_admin_token: SecretStr | None = Field(default=None, validation_alias="OKTA_ADMIN_TOKEN")
 
+    # The same check, authenticated as an Okta API-services app instead of as a
+    # person (v1.4). Preferred over OKTA_ADMIN_TOKEN when both halves are set:
+    # no admin seat to license, one granted scope (okta.users.read), and nothing
+    # to write with if it leaks. The key is the app's PRIVATE JWK as one line of
+    # JSON; the matching public key is registered on the app in Okta.
+    okta_service_client_id: str | None = Field(
+        default=None, validation_alias="OKTA_SERVICE_CLIENT_ID"
+    )
+    okta_service_private_key: SecretStr | None = Field(
+        default=None, validation_alias="OKTA_SERVICE_PRIVATE_KEY"
+    )
+
     # Server-wide login gate, enforced once at /okta/callback. Empty = any
     # authenticated Okta user. Non-empty + a token with no `groups` claim = DENY
     # (fail-closed): treating an absent claim as "no restriction" would turn a
@@ -243,6 +255,10 @@ class Settings(BaseSettings):
 
     def okta_admin_token_value(self) -> str | None:
         return self.okta_admin_token.get_secret_value() if self.okta_admin_token else None
+
+    def okta_service_private_key_value(self) -> str | None:
+        key = self.okta_service_private_key
+        return key.get_secret_value() if key else None
 
     # --- boot guard ---------------------------------------------------------
 

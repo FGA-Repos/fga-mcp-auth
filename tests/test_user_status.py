@@ -14,9 +14,11 @@ rather than reaching a real tenant.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx
+import jwt
 import pytest
 import respx
 from conftest import (
@@ -31,11 +33,12 @@ from conftest import (
     okta_me_url,
     okta_user_url,
 )
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from fga_mcp_auth import Settings
 from fga_mcp_auth.constants import USER_STATUS_CACHE_TTL
 from fga_mcp_auth.grants import TokenError, authorization_code_grant
-from fga_mcp_auth.user_status import OktaUserStatus, admin_base
+from fga_mcp_auth.user_status import OktaUserStatus, admin_base, load_service_key
 
 # Statuses an offboarded or blocked account can be in. LOCKED_OUT is in here on
 # purpose: it is temporary and self-service, but it is still a state the person
@@ -611,3 +614,176 @@ class TestAdminBase:
     def test_a_trailing_slash_does_not_double_up(self):
         checker = OktaUserStatus(issuer="https://example.okta.com/", admin_token="t")
         assert checker._base == "https://example.okta.com"
+
+
+# --- v1.4: the same check, authenticated as an Okta API-services app -----------
+
+SERVICE_CLIENT_ID = "0oaservicestatuscheck"
+TOKEN_URL = f"{OKTA_ISSUER}/oauth2/v1/token"
+_SERVICE_RSA = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+SERVICE_JWK = json.dumps(
+    {
+        **json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_SERVICE_RSA)),
+        "kid": "test-kid",
+        "alg": "RS256",
+    }
+)
+SERVICE_PUBLIC_JWK = jwt.algorithms.RSAAlgorithm.to_jwk(_SERVICE_RSA.public_key())
+
+
+def service_provider(**kwargs):
+    """A provider with the status check ON via the service app."""
+    return make_provider(
+        okta_service_client_id=SERVICE_CLIENT_ID, okta_service_private_key=SERVICE_JWK, **kwargs
+    )
+
+
+def token_route(status_code: int = 200, *, body: dict | None = None, side_effect=None):
+    route = respx.post(TOKEN_URL)
+    if side_effect is not None:
+        return route.mock(side_effect=side_effect)
+    if body is None:
+        body = {"token_type": "Bearer", "expires_in": 3600, "access_token": "app-access-token"}
+    return route.mock(return_value=httpx.Response(status_code, json=body))
+
+
+def service_canary_route(status_code: int = 200):
+    return respx.get(f"{OKTA_ISSUER}/api/v1/users", params={"limit": "1"}).mock(
+        return_value=httpx.Response(status_code, json=[])
+    )
+
+
+def service_user_route(status_code: int = 200, *, status: str = "ACTIVE"):
+    return respx.get(okta_user_url(USER["email"])).mock(
+        return_value=httpx.Response(status_code, json={"id": USER["sub"], "status": status})
+    )
+
+
+class TestServiceApp:
+    """OKTA_SERVICE_CLIENT_ID + OKTA_SERVICE_PRIVATE_KEY: no SSWS token, no
+    licensed admin seat. Same verdicts, same fail-open policy, a different
+    Authorization header and a different canary."""
+
+    async def test_an_active_user_passes_with_a_bearer_token(self, caplog):
+        provider = service_provider()
+        with caplog.at_level(logging.INFO), respx.mock:
+            token = token_route()
+            canary = service_canary_route()
+            lookup = service_user_route()
+            await refresh(provider)
+        assert token.call_count == 1
+        assert canary.calls[0].request.headers["authorization"] == "Bearer app-access-token"
+        assert lookup.calls[0].request.headers["authorization"] == "Bearer app-access-token"
+        assert "refresh-time Okta user-status check ENABLED" in caplog.text
+
+    async def test_the_assertion_is_what_okta_requires(self):
+        provider = service_provider()
+        with respx.mock:
+            token = token_route()
+            service_canary_route()
+            service_user_route()
+            await refresh(provider)
+        form = dict(httpx.QueryParams(token.calls[0].request.content.decode()))
+        assert form["grant_type"] == "client_credentials"
+        assert form["scope"] == "okta.users.read"
+        assert form["client_assertion_type"].endswith(":jwt-bearer")
+        assertion = form["client_assertion"]
+        assert jwt.get_unverified_header(assertion)["kid"] == "test-kid"
+        claims = jwt.decode(
+            assertion,
+            jwt.algorithms.RSAAlgorithm.from_jwk(SERVICE_PUBLIC_JWK),
+            algorithms=["RS256"],
+            audience=TOKEN_URL,
+        )
+        assert claims["iss"] == claims["sub"] == SERVICE_CLIENT_ID
+        assert 0 < claims["exp"] - claims["iat"] <= 3600
+        assert claims["jti"]
+
+    async def test_the_access_token_is_reused_across_lookups(self):
+        provider = service_provider()
+        client = make_client()
+        with respx.mock:
+            token = token_route()
+            service_canary_route()
+            service_user_route()
+            await refresh(provider, client)
+            provider._user_status._allowed_until.clear()
+            await refresh(provider, client)
+        assert token.call_count == 1
+
+    @pytest.mark.parametrize("status", DENIED_STATUSES)
+    async def test_an_inactive_user_is_refused(self, status):
+        provider = service_provider()
+        with respx.mock:
+            token_route()
+            service_canary_route()
+            service_user_route(status=status)
+            with pytest.raises(TokenError):
+                await refresh(provider)
+
+    async def test_a_rejected_credential_fails_open_and_says_so(self, caplog):
+        """invalid_client: wrong key, or the app was deleted or deactivated."""
+        provider = service_provider()
+        with caplog.at_level(logging.INFO), respx.mock:
+            token_route(401, body={"error": "invalid_client", "error_description": "no"})
+            await refresh(provider)  # allowed
+        assert "user-status check is EFFECTIVELY OFF" in caplog.text
+        assert "invalid_client" in caplog.text
+        assert "Okta user-status check unavailable" in caplog.text
+
+    async def test_an_unreachable_token_endpoint_fails_open(self, caplog):
+        provider = service_provider()
+        with caplog.at_level(logging.INFO), respx.mock:
+            token_route(side_effect=httpx.ConnectTimeout("slow"))
+            await refresh(provider)
+        assert "EFFECTIVELY OFF" not in caplog.text
+        assert "Okta user-status check unavailable" in caplog.text
+
+    async def test_a_401_on_lookup_drops_the_cached_token(self):
+        provider = service_provider()
+        client = make_client()
+        with respx.mock:
+            token = token_route()
+            service_canary_route()
+            service_user_route(401)
+            await refresh(provider, client)  # fails open
+            await refresh(provider, client)
+        assert token.call_count == 2
+
+    async def test_the_key_never_appears_in_logs(self, caplog):
+        provider = service_provider()
+        with caplog.at_level(logging.DEBUG), respx.mock:
+            token_route(401, body={"error": "invalid_client"})
+            await refresh(provider)
+        assert json.loads(SERVICE_JWK)["d"] not in caplog.text
+
+    def test_the_service_app_wins_over_an_ssws_token(self):
+        provider = service_provider(okta_admin_token=OKTA_ADMIN_TOKEN)
+        assert provider._user_status._service is not None
+
+    def test_an_unusable_key_is_an_error_not_a_quiet_off(self, caplog):
+        with caplog.at_level(logging.INFO):
+            provider = make_provider(
+                okta_service_client_id=SERVICE_CLIENT_ID, okta_service_private_key="not json"
+            )
+        assert provider._user_status is None
+        assert "user-status check is EFFECTIVELY OFF" in caplog.text
+
+    def test_an_unusable_key_falls_back_to_the_ssws_token(self):
+        provider = make_provider(
+            okta_service_client_id=SERVICE_CLIENT_ID,
+            okta_service_private_key="not json",
+            okta_admin_token=OKTA_ADMIN_TOKEN,
+        )
+        assert provider._user_status is not None
+        assert provider._user_status._service is None
+
+    def test_a_public_key_is_rejected(self):
+        with pytest.raises(ValueError, match="private"):
+            load_service_key(SERVICE_PUBLIC_JWK)
+
+    def test_half_a_configuration_is_ignored_with_a_warning(self, caplog):
+        with caplog.at_level(logging.INFO):
+            provider = make_provider(okta_service_client_id=SERVICE_CLIENT_ID)
+        assert provider._user_status is None
+        assert "needs both" in caplog.text

@@ -56,7 +56,7 @@ from .okta import OktaOIDC
 from .redirects import is_allowed_redirect
 from .settings import Settings
 from .tokens import InvalidTokenFormat
-from .user_status import OktaUserStatus
+from .user_status import OktaUserStatus, load_service_key
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +202,29 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
         an env var nobody remembers setting.
         """
         admin_token = self.settings.okta_admin_token_value()
-        if not admin_token:
+        service_id = self.settings.okta_service_client_id
+        service_key_raw = self.settings.okta_service_private_key_value()
+        service_key = None
+        if service_id and service_key_raw:
+            try:
+                service_key = load_service_key(service_key_raw)
+            except ValueError as exc:
+                # ERROR with the alerting phrase, not a quiet fallback: someone
+                # configured the check and it is not going to run on this key.
+                logger.error(
+                    "refresh-time Okta user-status check is EFFECTIVELY OFF: "
+                    "OKTA_SERVICE_PRIVATE_KEY is unusable (%s).%s",
+                    exc,
+                    " Falling back to OKTA_ADMIN_TOKEN." if admin_token else "",
+                    extra={"event_category": "auth.config.error", "server": self._audience},
+                )
+        elif service_id or service_key_raw:
+            logger.warning(
+                "Only one of OKTA_SERVICE_CLIENT_ID / OKTA_SERVICE_PRIVATE_KEY is set; the "
+                "service app needs both and is being ignored.",
+                extra={"event_category": "auth.config.warning", "server": self._audience},
+            )
+        if not admin_token and service_key is None:
             logger.info(
                 "refresh-time Okta user-status check DISABLED (OKTA_ADMIN_TOKEN not set): a "
                 "deactivated Okta account keeps working until its refresh token expires, up "
@@ -237,6 +259,8 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
         return OktaUserStatus(
             issuer=self.settings.okta_issuer,
             admin_token=admin_token,
+            service_client_id=service_id if service_key is not None else None,
+            service_key=service_key,
             server=self._audience or "",
         )
 

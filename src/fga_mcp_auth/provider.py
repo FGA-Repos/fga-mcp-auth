@@ -209,15 +209,24 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
             try:
                 service_key = load_service_key(service_key_raw)
             except ValueError as exc:
-                # ERROR with the alerting phrase, not a quiet fallback: someone
-                # configured the check and it is not going to run on this key.
-                logger.error(
-                    "refresh-time Okta user-status check is EFFECTIVELY OFF: "
-                    "OKTA_SERVICE_PRIVATE_KEY is unusable (%s).%s",
-                    exc,
-                    " Falling back to OKTA_ADMIN_TOKEN." if admin_token else "",
-                    extra={"event_category": "auth.config.error", "server": self._audience},
-                )
+                if admin_token:
+                    # The check still runs, on the wider credential. Worth an
+                    # ERROR, but not the alerting phrase: nothing is off.
+                    logger.error(
+                        "OKTA_SERVICE_PRIVATE_KEY is unusable (%s); the user-status check is "
+                        "falling back to OKTA_ADMIN_TOKEN.",
+                        exc,
+                        extra={"event_category": "auth.config.error", "server": self._audience},
+                    )
+                else:
+                    # The alerting phrase, not a quiet off: someone configured
+                    # the check and it is not going to run on this key.
+                    logger.error(
+                        "refresh-time Okta user-status check is EFFECTIVELY OFF: "
+                        "OKTA_SERVICE_PRIVATE_KEY is unusable (%s).",
+                        exc,
+                        extra={"event_category": "auth.config.error", "server": self._audience},
+                    )
         elif service_id or service_key_raw:
             logger.warning(
                 "Only one of OKTA_SERVICE_CLIENT_ID / OKTA_SERVICE_PRIVATE_KEY is set; the "

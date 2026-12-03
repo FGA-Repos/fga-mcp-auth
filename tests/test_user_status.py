@@ -787,3 +787,92 @@ class TestServiceApp:
             provider = make_provider(okta_service_client_id=SERVICE_CLIENT_ID)
         assert provider._user_status is None
         assert "needs both" in caplog.text
+
+    # --- review findings: these two functions must never raise ---------------
+
+    @pytest.mark.parametrize("body", [["x"], "Forbidden", 7])
+    async def test_a_non_object_error_body_does_not_raise(self, body):
+        provider = service_provider()
+        with respx.mock:
+            respx.post(TOKEN_URL).mock(return_value=httpx.Response(403, json=body))
+            await refresh(provider)  # allowed, not a 500
+
+    async def test_an_unforeseen_error_building_the_credential_fails_open(
+        self, monkeypatch, caplog
+    ):
+        provider = service_provider()
+
+        def boom(self):
+            raise RuntimeError("secret-looking detail")
+
+        monkeypatch.setattr("fga_mcp_auth.user_status.OktaServiceAppAuth._assertion", boom)
+        with caplog.at_level(logging.INFO), respx.mock:
+            await refresh(provider)
+        assert "Okta user-status check unavailable" in caplog.text
+        assert "secret-looking detail" not in caplog.text
+
+    @pytest.mark.parametrize("token", [None, "", 123, "caf\u00e9"])
+    async def test_an_unusable_access_token_fails_open(self, token):
+        provider = service_provider()
+        with respx.mock:
+            token_route(body={"token_type": "Bearer", "expires_in": 3600, "access_token": token})
+            await refresh(provider)
+
+    async def test_a_failed_canary_credential_is_not_fetched_twice_in_one_refresh(self):
+        provider = service_provider()
+        with respx.mock:
+            token = token_route(side_effect=httpx.ConnectTimeout("slow"))
+            await refresh(provider)
+        assert token.call_count == 1
+
+    async def test_the_credential_is_retried_on_the_next_refresh(self):
+        provider = service_provider()
+        client = make_client()
+        with respx.mock:
+            token = token_route(side_effect=httpx.ConnectTimeout("slow"))
+            await refresh(provider, client)
+            token_route()
+            lookup = service_user_route()
+            await refresh(provider, client)
+        assert lookup.call_count == 1
+
+    async def test_a_rejected_canary_is_effectively_off_and_drops_the_token(self, caplog):
+        provider = service_provider()
+        with caplog.at_level(logging.INFO), respx.mock:
+            token_route()
+            service_canary_route(403)
+            service_user_route()
+            await refresh(provider)
+        assert "user-status check is EFFECTIVELY OFF" in caplog.text
+
+    async def test_the_token_is_reminted_after_it_expires(self, monkeypatch):
+        provider = service_provider()
+        client = make_client()
+        with respx.mock:
+            token = token_route()
+            service_canary_route()
+            service_user_route()
+            await refresh(provider, client)
+            provider._user_status._allowed_until.clear()
+            provider._user_status._service._expires_at = 0.0  # as if an hour passed
+            await refresh(provider, client)
+        assert token.call_count == 2
+
+    def test_a_key_with_a_non_string_kid_is_refused_at_boot(self):
+        bad = json.dumps({**json.loads(SERVICE_JWK), "kid": 123})
+        with pytest.raises(ValueError):
+            load_service_key(bad)
+
+    def test_a_symmetric_key_is_refused(self):
+        with pytest.raises(ValueError):
+            load_service_key(json.dumps({"kty": "oct", "k": "c2VjcmV0", "d": "x", "alg": "HS256"}))
+
+    def test_a_bad_key_with_an_ssws_fallback_does_not_trip_the_alert(self, caplog):
+        with caplog.at_level(logging.INFO):
+            make_provider(
+                okta_service_client_id=SERVICE_CLIENT_ID,
+                okta_service_private_key="not json",
+                okta_admin_token=OKTA_ADMIN_TOKEN,
+            )
+        assert "EFFECTIVELY OFF" not in caplog.text
+        assert "falling back to OKTA_ADMIN_TOKEN" in caplog.text

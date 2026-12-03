@@ -124,6 +124,9 @@ def admin_base(issuer: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+SERVICE_KEY_ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"})
+
+
 class OktaCredentialError(Exception):
     """The Okta credential could not produce an Authorization header.
 
@@ -154,6 +157,18 @@ def load_service_key(private_key: str) -> jwt.PyJWK:
         raise ValueError(f"not a usable JWK ({type(exc).__name__})") from None
     if not isinstance(data, dict) or "d" not in data:
         raise ValueError("the JWK has no private component; paste the PRIVATE key")
+    if key.algorithm_name not in SERVICE_KEY_ALGORITHMS:
+        # Okta accepts RS* and ES* for private_key_jwt. An `oct` key with a
+        # stray "d", or a PS256 key, would load and then be refused forever.
+        raise ValueError(f"unsupported key algorithm {key.algorithm_name!r}")
+    try:
+        # Sign once, now. A key that parses but cannot sign (a non-string
+        # `kid`, a malformed private component) would otherwise raise on every
+        # refresh instead of once at boot.
+        headers = {"kid": key.key_id} if key.key_id else None
+        jwt.encode({"probe": 1}, key.key, algorithm=key.algorithm_name, headers=headers)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"the JWK cannot sign ({type(exc).__name__})") from None
     return key
 
 
@@ -233,8 +248,11 @@ class OktaServiceAppAuth:
             # invalid_scope (the okta.users.read grant is missing) both land
             # here. Okta's `error` code is a fixed vocabulary, safe to log; the
             # description is not echoed.
+            # A body that is JSON but not an object (a proxy's bare string or
+            # list) must not raise out of here either.
             try:
-                code = str(resp.json().get("error", ""))[:40]
+                body = resp.json()
+                code = str(body.get("error", ""))[:40] if isinstance(body, dict) else ""
             except ValueError:
                 code = ""
             raise OktaCredentialError(
@@ -250,6 +268,12 @@ class OktaServiceAppAuth:
             raise OktaCredentialError(
                 f"unreadable token response ({type(exc).__name__})", definitive=False
             ) from exc
+        if not isinstance(token, str) or not token or not token.isascii():
+            # httpx would raise building the header from this, and not as an
+            # httpx.HTTPError.
+            raise OktaCredentialError(
+                "token response carried no usable access_token", definitive=False
+            )
         self._token = token
         self._expires_at = time.monotonic() + max(0, lifetime - self._SKEW)
         return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
@@ -293,6 +317,7 @@ class OktaUserStatus:
         # The service app wins when both are configured: it is the narrower
         # credential, and a leftover SSWS token should not keep being used.
         self._service: OktaServiceAppAuth | None = None
+        self._canary_credential_failure: str | None = None
         self._headers: dict[str, str] = {}
         if service_client_id and service_key:
             self._service = OktaServiceAppAuth(
@@ -319,7 +344,18 @@ class OktaUserStatus:
         """Static for SSWS; a cached Bearer token for the service app."""
         if self._service is None:
             return self._headers
-        return await self._service.headers(timeout=timeout)
+        try:
+            return await self._service.headers(timeout=timeout)
+        except OktaCredentialError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # check() and verify_admin_token() promise never to raise, because a
+            # raise there is a 500 on the token endpoint of every server. Anything
+            # unforeseen in signing or parsing becomes "unavailable" (fail open),
+            # named by type only so nothing secret rides along in the message.
+            raise OktaCredentialError(
+                f"unexpected {type(exc).__name__} building the Okta credential", definitive=False
+            ) from None
 
     async def verify_admin_token(self) -> None:
         """Ask Okta once whether OKTA_ADMIN_TOKEN is a credential it accepts.
@@ -341,6 +377,7 @@ class OktaUserStatus:
         try:
             headers = await self._auth_headers(timeout=USER_STATUS_BOOT_TIMEOUT)
         except OktaCredentialError as exc:
+            self._canary_credential_failure = exc.reason
             if exc.definitive:
                 self._log_effectively_off(exc.reason, common)
             else:
@@ -427,6 +464,13 @@ class OktaUserStatus:
             # after the no-email guard so a token with nothing to look up does
             # not trigger an Okta round-trip either.
             await self.verify_admin_token()
+            if self._canary_credential_failure is not None:
+                # The canary could not get a credential a moment ago; asking
+                # again inside this same refresh would double the wait claude.ai
+                # is sitting through for the same answer. Fail open now.
+                reason, self._canary_credential_failure = self._canary_credential_failure, None
+                self._unavailable(email, reason)
+                return StatusVerdict(True, "unavailable")
 
         now = time.monotonic()
         deadline = self._allowed_until.get(email)

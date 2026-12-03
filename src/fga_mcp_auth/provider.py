@@ -303,9 +303,11 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
         user: dict,
         ttl: int,
         now: int | None = None,
+        session_start: int | None = None,
     ) -> str:
         """`now` pins `iat` so a caller can express an absolute horizon as a TTL
-        without the clock moving underneath it (see refresh_token_grant)."""
+        without the clock moving underneath it (see refresh_token_grant).
+        `session_start` is the refresh token's `auth_time` (see tokens.mint)."""
         return tokens.mint(
             secret=self._secret,
             issuer=self._issuer,
@@ -316,6 +318,7 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
             user=user,
             ttl=ttl,
             now=now,
+            session_start=session_start,
         )
 
     def _verify(self, token: str, kind: str) -> dict | None:

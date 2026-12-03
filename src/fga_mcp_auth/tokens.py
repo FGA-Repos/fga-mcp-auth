@@ -90,27 +90,36 @@ def mint(
     user: dict[str, Any],
     ttl: int,
     now: int | None = None,
+    session_start: int | None = None,
 ) -> str:
+    """`session_start` becomes the `auth_time` claim (refresh tokens only).
+
+    `auth_time` is OIDC Core §2's "time when the End-User authentication
+    occurred", which is what it means here: the interactive login this session
+    descends from. It is what MAX_SESSION_TTL is counted from, and it is signed
+    like every other claim, so a client cannot move it. Optional and additive,
+    so no TOKEN_VERSION bump: a v1.4 build ignores it, and a token without it is
+    handled by grants.session_start_from.
+    """
     issued = int(time.time()) if now is None else now
-    return jwt.encode(
-        {
-            "iss": issuer,
-            "aud": audience,
-            "v": TOKEN_VERSION,
-            "sub": user.get("sub", ""),
-            "email": user.get("email", ""),
-            "name": user.get("name", ""),
-            "groups": user.get("groups", []),
-            "client_id": client_id,
-            "scope": " ".join(scopes),
-            "typ": kind,
-            "iat": issued,
-            "exp": issued + ttl,
-            "jti": secrets.token_urlsafe(12),
-        },
-        secret,
-        algorithm="HS256",
-    )
+    claims: dict[str, Any] = {
+        "iss": issuer,
+        "aud": audience,
+        "v": TOKEN_VERSION,
+        "sub": user.get("sub", ""),
+        "email": user.get("email", ""),
+        "name": user.get("name", ""),
+        "groups": user.get("groups", []),
+        "client_id": client_id,
+        "scope": " ".join(scopes),
+        "typ": kind,
+        "iat": issued,
+        "exp": issued + ttl,
+        "jti": secrets.token_urlsafe(12),
+    }
+    if session_start is not None:
+        claims["auth_time"] = session_start
+    return jwt.encode(claims, secret, algorithm="HS256")
 
 
 def verify(

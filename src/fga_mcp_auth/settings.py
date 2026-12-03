@@ -184,6 +184,15 @@ class Settings(BaseSettings):
         default=None, validation_alias="OKTA_SERVICE_PRIVATE_KEY"
     )
 
+    # Postgres DSN for the persistent OAuth client registry (v1.5, see
+    # client_store.py). Optional: unset means registered clients live in memory
+    # only, exactly as before, and every restart makes each connected client
+    # register again (one reconnect per user per redeploy). A secret, because a
+    # DSN carries the database password; it is never logged.
+    client_store_url: SecretStr | None = Field(
+        default=None, validation_alias="MCP_CLIENT_STORE_URL"
+    )
+
     # Server-wide login gate, enforced once at /okta/callback. Empty = any
     # authenticated Okta user. Non-empty + a token with no `groups` claim = DENY
     # (fail-closed): treating an absent claim as "no restriction" would turn a
@@ -259,6 +268,9 @@ class Settings(BaseSettings):
     def okta_service_private_key_value(self) -> str | None:
         key = self.okta_service_private_key
         return key.get_secret_value() if key else None
+
+    def client_store_url_value(self) -> str | None:
+        return self.client_store_url.get_secret_value() if self.client_store_url else None
 
     # --- boot guard ---------------------------------------------------------
 

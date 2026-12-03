@@ -88,6 +88,7 @@ ALL_ENV = [
     "OKTA_ADMIN_TOKEN",
     "OKTA_SERVICE_CLIENT_ID",
     "OKTA_SERVICE_PRIVATE_KEY",
+    "MCP_CLIENT_STORE_URL",
     "MCP_PORT",
 ]
 
@@ -173,6 +174,7 @@ def make_settings(
     okta_admin_token: str | None = None,
     okta_service_client_id: str | None = None,
     okta_service_private_key: str | None = None,
+    client_store_url: str | None = None,
 ) -> Settings:
     if service_token is _DERIVE_SERVICE_TOKEN:
         service_token = service_token_for(slug) if slug else None
@@ -187,6 +189,7 @@ def make_settings(
         okta_admin_token=okta_admin_token,
         okta_service_client_id=okta_service_client_id,
         okta_service_private_key=okta_service_private_key,
+        client_store_url=client_store_url,
         allowed_groups=allowed_groups,
         allowed_email_domains=allowed_email_domains,
         tool_gating_enabled=tool_gating,

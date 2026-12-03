@@ -15,7 +15,10 @@ Flow:
 7. Claude calls /mcp with Bearer <access_token>
 
 Only in-flight state lives in memory (pending logins, auth codes, the DCR
-registry). Tokens are stateless, so a redeploy never logs anyone out.
+registry). Tokens are stateless, so a redeploy cannot invalidate them — but
+without MCP_CLIENT_STORE_URL the DCR registry is memory-only, so a redeploy
+forgets every registered client and each connected user reconnects once. With
+it (v1.5), registrations are written through to Postgres (see client_store.py).
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ import secrets
 import time
 from collections import OrderedDict
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -42,6 +45,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
 
 from . import routes, tokens
+from .client_store import ClientStore
 from .constants import (
     AUTH_CODE_TTL,
     MAX_CLIENTS,
@@ -116,6 +120,7 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
         # state_key -> pending OAuth context awaiting the Okta round-trip
         self._pending: dict[str, dict] = {}
 
+        self._client_store = self._build_client_store()
         self._user_status = self._build_user_status()
         self._grants = GrantContext(
             settings=settings, mint=self._mint, user_status=self._user_status
@@ -192,6 +197,50 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
             detail,
             extra={"event_category": "auth.config.warning"},
         )
+
+    def _build_client_store(self) -> ClientStore | None:
+        """Build the persistent client registry, or say why there isn't one.
+
+        Announced at boot either way, like the status check: whether a redeploy
+        logs every connected user out is something to read in the startup log,
+        not to infer. The DSN is a secret and never appears in any line here.
+        """
+        dsn = self.settings.client_store_url_value()
+        common = {"event_category": "auth.config", "server": self._audience}
+        if not dsn:
+            logger.info(
+                "OAuth client store DISABLED (MCP_CLIENT_STORE_URL not set): registered clients "
+                "live in memory only, so a restart or redeploy makes every connected client "
+                "register again and its user reconnect.",
+                extra=common,
+            )
+            return None
+        try:
+            scheme = urlsplit(dsn).scheme.lower()
+        except ValueError:
+            scheme = ""
+        problem = None
+        if scheme not in ("postgres", "postgresql"):
+            problem = "MCP_CLIENT_STORE_URL is not a postgres:// or postgresql:// DSN"
+        elif not self._audience:
+            # Rows are scoped by server; with no slug every server would share
+            # one namespace. Unreachable over HTTP (the slug is boot-required).
+            problem = "MCP_SERVER_SLUG is not set, so stored clients cannot be scoped to a server"
+        if problem:
+            logger.error(
+                "OAuth client store DISABLED: %s. Registered clients live in memory only.",
+                problem,
+                extra={**common, "event_category": "auth.config.error"},
+            )
+            return None
+        logger.info(
+            "OAuth client store ENABLED (Postgres, MCP_CLIENT_STORE_URL; rows scoped to %s): "
+            "registered clients survive a restart or redeploy. A store failure is a warning "
+            "and falls back to memory; it never blocks a login.",
+            self._audience,
+            extra=common,
+        )
+        return ClientStore(dsn, server=self._audience, secret=self._secret)
 
     def _build_user_status(self) -> OktaUserStatus | None:
         """Build the refresh-time Okta status checker, or say why there isn't one.
@@ -366,12 +415,30 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
 
     # --- OAuthAuthorizationServerProvider protocol -------------------------
 
+    def _remember_client(self, client: OAuthClientInformationFull) -> None:
+        """Insert into the in-memory registry under its LRU cap."""
+        self._clients[client.client_id] = client
+        self._clients.move_to_end(client.client_id)
+        while len(self._clients) > MAX_CLIENTS:
+            evicted, _ = self._clients.popitem(last=False)
+            logger.info("Evicted oldest OAuth client %s (registry at cap)", evicted)
+
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         client = self._clients.get(client_id)
         if client is not None:
             # LRU, not FIFO: a registration flood evicts idle clients, not the
             # ones staff are actively connecting with.
             self._clients.move_to_end(client_id)
+            return client
+        if self._client_store is None:
+            return None
+        # A memory miss: restarted since this client registered, evicted by
+        # the cap, or registered on another instance. The store only answers
+        # for SDK-shaped ids, decrypts, re-checks the redirect allowlist, and
+        # never raises — any failure is simply "not found", as before v1.5.
+        client = await self._client_store.load(client_id)
+        if client is not None:
+            self._remember_client(client)
         return client
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -395,11 +462,13 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
                     "redirect_uri must be an allowlisted client callback "
                     "(Claude, Cursor) or http/https on localhost.",
                 )
-        self._clients[client_info.client_id] = client_info
-        while len(self._clients) > MAX_CLIENTS:
-            evicted, _ = self._clients.popitem(last=False)
-            logger.info("Evicted oldest OAuth client %s (registry at cap)", evicted)
+        self._remember_client(client_info)
         logger.info("Registered OAuth client %s", client_info.client_id)
+        if self._client_store is not None:
+            # After the allowlist, so a refused registration is never stored.
+            # Memory already holds it, so a store failure (logged inside, never
+            # raised) costs only persistence across the next restart.
+            await self._client_store.save(client_info)
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams

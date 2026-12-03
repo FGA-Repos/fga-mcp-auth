@@ -98,6 +98,34 @@ MAX_CLIENTS = 500
 # (oldest first), which then fails as "invalid or expired" and is retried.
 MAX_PENDING = 5000
 
+# --- persistent client store (opt-in, MCP_CLIENT_STORE_URL) -----------------
+# The registry above, written through to Postgres so a redeploy does not forget
+# every registered client (see client_store.py). Every number here is sized for
+# one fact: the store sits on an UNAUTHENTICATED path (/register, and the client
+# lookup behind /authorize and /token) and on a tiny shared database (about 22
+# connections across ten servers), so it has to be cheap to refuse.
+#
+# Whole-operation budget: connect, query, close. A slow database must turn into
+# "not found" quickly, not into a hung /token request claude.ai is waiting on.
+CLIENT_STORE_TIMEOUT = 3.0
+# Concurrent store operations per process. No pool: each operation opens and
+# closes its own connection, so this is also the most connections one server can
+# ever hold. Past it, a lookup is "not found" and a registration is memory-only.
+CLIENT_STORE_MAX_IN_FLIGHT = 2
+# Unknown client_ids remembered as unknown, so replaying one does not cost a
+# connection each time. Bounded both ways: a flood of distinct ids evicts the
+# oldest, and an entry expires so a genuinely new row is found within a minute.
+CLIENT_STORE_MISS_CACHE_SIZE = 1000
+CLIENT_STORE_MISS_TTL = 60
+# Rows this server has not loaded for this long are deleted on the next write.
+CLIENT_STORE_IDLE_DAYS = 180
+# Rows kept per server, most recently used first; the rest are deleted on the
+# next write. The database twin of MAX_CLIENTS: /register is an open write
+# primitive, and without a cap a registration flood is unbounded disk on a
+# database ten servers share. Same trade as the in-memory cap: a flood can push
+# out an idle client, which then re-registers on its next connect.
+CLIENT_STORE_MAX_ROWS = 5000
+
 # --- identity ---------------------------------------------------------------
 SERVICE_CLIENT_ID = "fga-service-token"  # synthetic client_id for the static bearer
 OKTA_SCOPES = "openid email profile groups"

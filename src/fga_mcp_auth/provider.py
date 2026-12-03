@@ -241,28 +241,39 @@ class FGAAuthProvider(OAuthAuthorizationServerProvider):
                 extra={"event_category": "auth.config", "server": self._audience},
             )
             return None
+        # Name the credential that will actually be used, in every line below.
+        # The service app wins when both are set (see OktaUserStatus), and a
+        # boot line naming OKTA_ADMIN_TOKEN on a server that runs on the service
+        # app sends whoever is debugging it to the wrong credential.
+        credential = (
+            "the Okta service app (OKTA_SERVICE_CLIENT_ID)"
+            if service_key is not None
+            else "OKTA_ADMIN_TOKEN"
+        )
         if not self.settings.okta_issuer:
             # Nothing to call. Warn rather than raise: OKTA_ISSUER is already
             # boot-required for an HTTP deployment (require_http_complete), so
             # the only way to reach this is a local/stdio build where refusing to
             # construct the provider would be the bigger surprise.
             logger.warning(
-                "OKTA_ADMIN_TOKEN is set but OKTA_ISSUER is not, so the Okta admin API has no "
-                "host to call: the refresh-time user-status check is DISABLED.",
+                "%s is set but OKTA_ISSUER is not, so the Okta admin API has no host to call: "
+                "the refresh-time user-status check is DISABLED.",
+                credential,
                 extra={"event_category": "auth.config.warning", "server": self._audience},
             )
             return None
-        # CONFIGURED, not ENABLED. An SSWS token in the environment is not the
-        # same thing as an SSWS token Okta accepts, and this check fails open, so
+        # CONFIGURED, not ENABLED. A credential in the environment is not the
+        # same thing as a credential Okta accepts, and this check fails open, so
         # a revoked or under-scoped one is dead quietly while a boot line claims
         # it is running. The confident "ENABLED" line is emitted by
         # OktaUserStatus.verify_admin_token() once Okta has agreed, and an
         # outright rejection is an ERROR from the same place.
         logger.info(
-            "refresh-time Okta user-status check CONFIGURED (%ds cache); OKTA_ADMIN_TOKEN is "
-            "verified against Okta on first use, and that result — not this line — says "
-            "whether the check is actually running.",
+            "refresh-time Okta user-status check CONFIGURED (%ds cache); %s is verified "
+            "against Okta on first use, and that result — not this line — says whether the "
+            "check is actually running.",
             USER_STATUS_CACHE_TTL,
+            credential,
             extra={"event_category": "auth.config", "server": self._audience},
         )
         return OktaUserStatus(

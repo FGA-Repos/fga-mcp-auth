@@ -441,10 +441,12 @@ class OktaUserStatus:
             return
 
         logger.info(
-            "refresh-time Okta user-status check ENABLED (%ds cache, admin token accepted by "
-            "Okta): a deactivated Okta account loses access within one access-token lifetime. "
-            "Unavailable Okta = the refresh is allowed and warned about.",
+            "refresh-time Okta user-status check ENABLED (%ds cache, %s accepted by Okta): a "
+            "deactivated Okta account loses access within one access-token lifetime, and an "
+            "Okta-confirmed refresh extends the session. Unavailable Okta = the refresh is "
+            "allowed, warned about, and extends nothing.",
             self._ttl,
+            self._cred,
             extra=common,
         )
 

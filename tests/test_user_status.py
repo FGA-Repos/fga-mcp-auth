@@ -389,7 +389,7 @@ class TestAdminTokenCanary:
             users_route(status="ACTIVE")
             await refresh(provider)
         assert "refresh-time Okta user-status check ENABLED" in caplog.text
-        assert "admin token accepted by Okta" in caplog.text
+        assert "OKTA_ADMIN_TOKEN accepted by Okta" in caplog.text
 
     async def test_the_canary_carries_the_ssws_header(self):
         provider = checking_provider()
@@ -756,6 +756,34 @@ class TestServiceApp:
             token_route(401, body={"error": "invalid_client"})
             await refresh(provider)
         assert json.loads(SERVICE_JWK)["d"] not in caplog.text
+
+    def test_the_configured_line_names_the_service_app_not_the_ssws_token(self, caplog):
+        """v1.5 wording fix: the boot line names the credential actually in use.
+        The monitored phrase stays intact."""
+        with caplog.at_level(logging.INFO):
+            service_provider(okta_admin_token=OKTA_ADMIN_TOKEN)
+        line = next(r.getMessage() for r in caplog.records if "CONFIGURED" in r.getMessage())
+        assert "refresh-time Okta user-status check CONFIGURED" in line
+        assert "service app" in line
+        assert "OKTA_ADMIN_TOKEN" not in line
+
+    def test_the_configured_line_names_the_ssws_token_when_that_is_in_use(self, caplog):
+        with caplog.at_level(logging.INFO):
+            make_provider(okta_admin_token=OKTA_ADMIN_TOKEN)
+        line = next(r.getMessage() for r in caplog.records if "CONFIGURED" in r.getMessage())
+        assert "OKTA_ADMIN_TOKEN is verified against Okta" in line
+
+    async def test_the_enabled_line_names_the_service_app(self, caplog):
+        provider = service_provider()
+        with caplog.at_level(logging.INFO), respx.mock:
+            token_route()
+            service_canary_route()
+            service_user_route()
+            await refresh(provider)
+        line = next(r.getMessage() for r in caplog.records if "ENABLED" in r.getMessage())
+        assert "refresh-time Okta user-status check ENABLED" in line
+        assert "service app" in line and "accepted by Okta" in line
+        assert "admin token" not in line and "OKTA_ADMIN_TOKEN" not in line
 
     def test_the_service_app_wins_over_an_ssws_token(self):
         provider = service_provider(okta_admin_token=OKTA_ADMIN_TOKEN)
